@@ -1,76 +1,359 @@
 
-name: Extract Gold Input PKG
+name: Gold Input v00.11 - Full Reverse Engineering
 
 on:
   workflow_dispatch:
     inputs:
-      pkg_path:
-        description: "Caminho do PKG dentro do repositório"
+      source_path:
+        description: "Caminho do PKG ou ZIP dentro do repositório"
         required: true
         default: "GoldInput-v00.11.pkg"
+      run_ghidra:
+        description: "Gerar pseudocódigo C e desassemblagem com Ghidra"
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  extract:
+  analyze:
+    name: Extrair, converter e analisar os binários
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+
     steps:
-      - name: Baixar repositório
+      - name: Baixar o repositório
         uses: actions/checkout@v4
 
-      - name: Instalar Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Instalar Java para o Ghidra
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
 
-      - name: Instalar extrator de PKG
-        run: cargo install --git https://github.com/paulomanrique/ps4-pkg-extractor.git
-
-      - name: Verificar PKG
-        shell: bash
-        run: |
-          test -f "${{ inputs.pkg_path }}" || {
-            echo "PKG não encontrado: ${{ inputs.pkg_path }}"
-            exit 1
-          }
-          ls -lh "${{ inputs.pkg_path }}"
-
-      - name: Extrair arquivos
-        shell: bash
-        run: |
-          mkdir -p output
-          pkgextract "${{ inputs.pkg_path }}" -o output/GoldInput-v00.11
-
-      - name: Analisar executáveis e gerar relatório
-        shell: bash
+      - name: Instalar ferramentas do sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y file binutils
-          mkdir -p output/relatorio
-          find output/GoldInput-v00.11 -type f -print | sort > output/relatorio/lista-arquivos.txt
-          find output/GoldInput-v00.11 -type f \( -name 'eboot.bin' -o -name '*.sprx' -o -name '*.elf' \) -print0 |
-          while IFS= read -r -d '' f; do
-            base=$(basename "$f")
-            {
-              echo "===== $f ====="
-              file "$f"
-              readelf -h "$f" 2>&1 || true
-              echo
-              echo "----- Strings relevantes (USB / mouse / input) -----"
-              strings -a "$f" | grep -iE 'mouse|usb|hid|input|pointer|deadzone|sensitivity|stick' | head -n 300 || true
-            } >> "output/relatorio/${base}.txt"
-          done
+          sudo apt-get install -y binutils file jq unzip zip curl git python3
 
-      - name: Compactar resultado
+      - name: Instalar Rust
+        if: endsWith(inputs.source_path, '.pkg')
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Extrair o PKG ou ZIP
+        env:
+          SOURCE_PATH: ${{ inputs.source_path }}
+        shell: bash
         run: |
-          cd output
-          zip -qr ../GoldInput-v00.11-extraido.zip .
+          set -euo pipefail
 
-      - name: Publicar arquivos extraídos
+          if [[ ! -f "$SOURCE_PATH" ]]; then
+            echo "Arquivo não encontrado: $SOURCE_PATH"
+            exit 1
+          fi
+
+          STAGE="$RUNNER_TEMP/goldinput_stage"
+          mkdir -p "$STAGE" analysis/extracted
+
+          case "${SOURCE_PATH,,}" in
+            *.pkg)
+              cargo install --git https://github.com/paulomanrique/ps4-pkg-extractor.git --locked
+              pkgextract "$SOURCE_PATH" -o "$STAGE/pkg"
+              ;;
+            *.zip)
+              unzip -q "$SOURCE_PATH" -d "$STAGE/outer"
+
+              while IFS= read -r -d '' nested_zip; do
+                nested_name="$(basename "${nested_zip%.zip}")"
+                mkdir -p "$STAGE/nested_$nested_name"
+                unzip -oq "$nested_zip" -d "$STAGE/nested_$nested_name"
+              done < <(find "$STAGE/outer" -type f -name '*.zip' -print0)
+              ;;
+            *)
+              echo "Formato não suportado."
+              exit 1
+              ;;
+          esac
+
+          APP_FILE="$(find "$STAGE" -type f -name 'goldinput_loader.prx' -print -quit || true)"
+
+          if [[ -z "$APP_FILE" ]]; then
+            echo "goldinput_loader.prx não encontrado."
+            find "$STAGE" -maxdepth 5 -type f | head -200
+            exit 1
+          fi
+
+          APP_DIR="$(dirname "$APP_FILE")"
+          cp -a "$APP_DIR/." analysis/extracted/
+
+          find analysis/extracted -type f -printf '%P\n' | sort > analysis/file-list.txt
+
+      - name: Converter SELF/PRX em ELF e gerar análise estática
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p analysis/elf analysis/static analysis/logs analysis/metadata
+
+          git clone --depth 1 https://github.com/SocraticBliss/ps4_unfself.git "$RUNNER_TEMP/ps4_unfself"
+          UNFSELF="$RUNNER_TEMP/ps4_unfself/ps4_unfself.py"
+
+          printf 'Arquivo\tFormato\tResultado\n' > analysis/metadata/conversion.tsv
+
+          while IFS= read -r -d '' original; do
+            magic="$(od -An -N4 -tx1 "$original" | tr -d ' \n')"
+            relative="${original#analysis/extracted/}"
+            safe_name="$(printf '%s' "$relative" | sed 's#[/ ]#__#g' | tr -cd 'A-Za-z0-9._-')"
+            output="analysis/elf/${safe_name}.elf"
+            log="analysis/logs/${safe_name}.unfself.log"
+
+            case "$magic" in
+              7f454c46)
+                cp "$original" "$output"
+                printf '%s\tELF\tCopiado sem conversão\n' "$relative" >> analysis/metadata/conversion.tsv
+                ;;
+              4f153d1d)
+                temp_dir="$(mktemp -d)"
+                cp "$original" "$temp_dir/input.self"
+
+                if (cd "$temp_dir" && python3 "$UNFSELF" input.self) > "$GITHUB_WORKSPACE/$log" 2>&1; then
+                  if [[ -s "$temp_dir/input.elf" ]] && [[ "$(od -An -N4 -tx1 "$temp_dir/input.elf" | tr -d ' \n')" == "7f454c46" ]]; then
+                    cp "$temp_dir/input.elf" "$output"
+                    printf '%s\tPS4 SELF\tConvertido para ELF\n' "$relative" >> analysis/metadata/conversion.tsv
+                  else
+                    printf '%s\tPS4 SELF\tConversão não gerou ELF válido\n' "$relative" >> analysis/metadata/conversion.tsv
+                  fi
+                else
+                  printf '%s\tPS4 SELF\tFalha na conversão; ver log\n' "$relative" >> analysis/metadata/conversion.tsv
+                fi
+
+                rm -rf "$temp_dir"
+                ;;
+            esac
+          done < <(find analysis/extracted -type f -print0)
+
+          if ! find analysis/elf -type f -name '*.elf' -print -quit | grep -q .; then
+            echo "Nenhum ELF foi produzido."
+          fi
+
+          while IFS= read -r -d '' elf; do
+            name="$(basename "$elf")"
+
+            strings -a -n 4 "$elf" > "analysis/static/${name}.strings.txt" || true
+
+            grep -Ein -C 3 'mouse|procon|usb|hid|input|pointer|deadzone|sensitiv|stick|sceUsbd|interrupttransfer|controltransfer' \
+              "analysis/static/${name}.strings.txt" > "analysis/static/${name}.mouse-usb-hits.txt" || true
+
+            readelf -W -a "$elf" > "analysis/static/${name}.readelf.txt" 2>&1 || true
+
+            objdump -d -Mintel "$elf" > "analysis/static/${name}.disassembly.txt" 2>&1 || true
+
+            file "$elf" >> analysis/metadata/file-types.txt
+
+          done < <(find analysis/elf -type f -name '*.elf' -print0)
+
+      - name: Baixar Ghidra oficial
+        if: inputs.run_ghidra
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_JSON="$RUNNER_TEMP/ghidra-release.json"
+
+          curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest -o "$RELEASE_JSON"
+
+          GHIDRA_URL="$(jq -r '.assets[] | select((.name | startswith("ghidra_")) and (.name | endswith(".zip"))) | .browser_download_url' "$RELEASE_JSON" | head -n 1)"
+
+          if [[ -z "$GHIDRA_URL" || "$GHIDRA_URL" == "null" ]]; then
+            echo "Não encontrei o ZIP oficial do Ghidra."
+            exit 1
+          fi
+
+          curl -fL --retry 3 "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+
+          mkdir -p "$RUNNER_TEMP/ghidra"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP/ghidra"
+
+          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra" -mindepth 1 -maxdepth 1 -type d -name 'ghidra_*' -print -quit)"
+
+          if [[ -z "$GHIDRA_HOME" ]]; then
+            echo "Pasta do Ghidra não encontrada."
+            exit 1
+          fi
+
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+
+          mkdir -p analysis/scripts analysis/decompiled analysis/ghidra-logs
+
+      - name: Criar script de exportação do pseudocódigo
+        if: inputs.run_ghidra
+        shell: bash
+        run: |
+          cat > analysis/scripts/ExportDecompiler.java <<'JAVA'
+          import ghidra.app.decompiler.DecompInterface;
+          import ghidra.app.decompiler.DecompileResults;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.listing.Function;
+          import ghidra.program.model.listing.FunctionIterator;
+          import ghidra.program.model.listing.Instruction;
+          import ghidra.program.model.listing.InstructionIterator;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStreamWriter;
+          import java.io.PrintWriter;
+          import java.nio.charset.StandardCharsets;
+
+          public class ExportDecompiler extends GhidraScript {
+
+              private PrintWriter writer(File file) throws Exception {
+                  return new PrintWriter(new OutputStreamWriter(
+                      new FileOutputStream(file), StandardCharsets.UTF_8));
+              }
+
+              @Override
+              public void run() throws Exception {
+                  String[] args = getScriptArgs();
+
+                  if (args.length < 1) {
+                      printerr("Informe a pasta de saída.");
+                      return;
+                  }
+
+                  String programName = currentProgram.getName().replaceAll("[^A-Za-z0-9._-]", "_");
+
+                  File outDir = new File(args[0], programName);
+
+                  if (!outDir.exists() && !outDir.mkdirs()) {
+                      throw new Exception("Não foi possível criar a pasta.");
+                  }
+
+                  DecompInterface decompiler = new DecompInterface();
+
+                  decompiler.toggleCCode(true);
+                  decompiler.toggleSyntaxTree(false);
+                  decompiler.setSimplificationStyle("decompile");
+
+                  if (!decompiler.openProgram(currentProgram)) {
+                      throw new Exception("Ghidra não conseguiu abrir o programa.");
+                  }
+
+                  int total = 0;
+                  int ok = 0;
+
+                  try (PrintWriter c = writer(new File(outDir, "pseudocode.c"));
+                       PrintWriter functions = writer(new File(outDir, "functions.txt"))) {
+
+                      FunctionIterator iterator =
+                          currentProgram.getFunctionManager().getFunctions(true);
+
+                      while (iterator.hasNext() && !monitor.isCancelled()) {
+
+                          Function function = iterator.next();
+                          total++;
+
+                          functions.println(
+                              function.getEntryPoint() + "\t" + function.getName());
+
+                          c.println("\n/* ------------------------------------------------------------ */");
+                          c.println("/* " + function.getName() + " @ " + function.getEntryPoint() + " */");
+                          c.println("/* ------------------------------------------------------------ */");
+
+                          DecompileResults result =
+                              decompiler.decompileFunction(function, 120, monitor);
+
+                          if (result != null &&
+                              result.decompileCompleted() &&
+                              result.getDecompiledFunction() != null) {
+
+                              c.println(result.getDecompiledFunction().getC());
+                              ok++;
+
+                          } else {
+
+                              c.println("/* Falha ao decompilar: " +
+                                  (result == null ? "sem resultado" :
+                                  result.getErrorMessage()) + " */");
+                          }
+                      }
+                  }
+
+                  try (PrintWriter asm = writer(new File(outDir, "disassembly.asm"))) {
+
+                      InstructionIterator instructions =
+                          currentProgram.getListing().getInstructions(true);
+
+                      while (instructions.hasNext() && !monitor.isCancelled()) {
+                          Instruction instruction = instructions.next();
+                          asm.println(instruction.getAddress() + ":\t" + instruction.toString());
+                      }
+                  }
+
+                  try (PrintWriter summary =
+                      writer(new File(outDir, "decompilation-summary.txt"))) {
+
+                      summary.println("Programa: " + currentProgram.getName());
+                      summary.println("Arquitetura: " + currentProgram.getLanguageID());
+                      summary.println("Funções encontradas: " + total);
+                      summary.println("Funções decompiladas: " + ok);
+                      summary.println("Saída: pseudocódigo reconstruído, não fonte original.");
+                  }
+
+                  decompiler.dispose();
+
+                  println("Exportadas " + ok + " de " + total + " funções.");
+              }
+          }
+          JAVA
+
+      - name: Executar análise e decompilação no Ghidra
+        if: inputs.run_ghidra
+        shell: bash
+        run: |
+          set -u
+
+          mkdir -p analysis/decompiled analysis/ghidra-logs "$RUNNER_TEMP/ghidra-projects"
+
+          found=0
+
+          while IFS= read -r -d '' elf; do
+            found=1
+
+            filename="$(basename "$elf")"
+            project="GI_$(printf '%s' "$filename" | tr -cd 'A-Za-z0-9_')"
+            log="analysis/ghidra-logs/${filename}.log"
+
+            echo "Analisando $filename com Ghidra..."
+
+            "$GHIDRA_HOME/support/analyzeHeadless" \
+              "$RUNNER_TEMP/ghidra-projects" "$project" \
+              -import "$elf" -overwrite \
+              -scriptPath "$GITHUB_WORKSPACE/analysis/scripts" \
+              -postScript ExportDecompiler.java "$GITHUB_WORKSPACE/analysis/decompiled" \
+              -analysisTimeoutPerFile 600 -max-cpu 2 > "$log" 2>&1 || {
+                echo "Erro em $filename. Consulte $log."
+              }
+
+          done < <(find analysis/elf -type f -name '*.elf' -print0)
+
+          if [[ "$found" -eq 0 ]]; then
+            echo "Nenhum ELF disponível para o Ghidra."
+          fi
+
+      - name: Criar ZIP final
+        if: always()
+        run: |
+          if [[ -d analysis ]]; then
+            zip -qr GoldInput-v00.11-reverso.zip analysis
+          fi
+
+      - name: Publicar os resultados
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GoldInput-v00.11-analise
+          name: GoldInput-v00.11-engenharia-reversa
           path: |
-            GoldInput-v00.11-extraido.zip
-            output/relatorio/
-          if-no-files-found: error
-          retention-days: 7
+            analysis/
+            GoldInput-v00.11-reverso.zip
+          if-no-files-found: warn
+          retention-days: 14
