@@ -1,196 +1,594 @@
 
-name: Gold Input v00.11 - Full Reverse Engineering
+name: Gold Input v00.11 - Deep Static Analysis
 
 on:
   workflow_dispatch:
     inputs:
       source_path:
-        description: "Caminho do PKG ou ZIP dentro do repositório"
+        description: "PKG original ou ZIP com os arquivos extraídos"
         required: true
         default: "GoldInput-v00.11.pkg"
-      run_ghidra:
-        description: "Gerar pseudocódigo C e desassemblagem com Ghidra"
-        required: true
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
+env:
+  PYTHONUNBUFFERED: "1"
+
 jobs:
-  analyze:
-    name: Extrair, converter e analisar os binários
+  reverse-engineering:
+    name: Extrair SELF, reconstruir ELF e gerar pseudocódigo
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Baixar o repositório
         uses: actions/checkout@v4
 
-      - name: Instalar Java para o Ghidra
+      - name: Preparar Java 25 para o Ghidra 12.2
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
-      - name: Instalar ferramentas do sistema
+      - name: Instalar ferramentas básicas
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils file jq unzip zip curl git python3
+          sudo apt-get install -y curl jq unzip zip file binutils python3 python3-pip
 
-      - name: Instalar Rust
-        if: endsWith(inputs.source_path, '.pkg')
+      - name: Instalar Rust para o extrator de PKG
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Extrair o PKG ou ZIP
+      - name: Preparar os arquivos de entrada
         env:
           SOURCE_PATH: ${{ inputs.source_path }}
         shell: bash
         run: |
           set -euo pipefail
-
-          if [[ ! -f "$SOURCE_PATH" ]]; then
-            echo "Arquivo não encontrado: $SOURCE_PATH"
-            exit 1
-          fi
-
-          STAGE="$RUNNER_TEMP/goldinput_stage"
-          mkdir -p "$STAGE" analysis/extracted
+          test -f "$SOURCE_PATH" || { echo "Arquivo não encontrado: $SOURCE_PATH"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/goldinput-input"
 
           case "${SOURCE_PATH,,}" in
             *.pkg)
               cargo install --git https://github.com/paulomanrique/ps4-pkg-extractor.git --locked
-              pkgextract "$SOURCE_PATH" -o "$STAGE/pkg"
+              pkgextract "$SOURCE_PATH" -o "$RUNNER_TEMP/goldinput-input/pkg"
+              INPUT_ROOT="$RUNNER_TEMP/goldinput-input/pkg"
               ;;
             *.zip)
-              unzip -q "$SOURCE_PATH" -d "$STAGE/outer"
-
-              while IFS= read -r -d '' nested_zip; do
-                nested_name="$(basename "${nested_zip%.zip}")"
-                mkdir -p "$STAGE/nested_$nested_name"
-                unzip -oq "$nested_zip" -d "$STAGE/nested_$nested_name"
-              done < <(find "$STAGE/outer" -type f -name '*.zip' -print0)
+              unzip -q "$SOURCE_PATH" -d "$RUNNER_TEMP/goldinput-input/zip"
+              INPUT_ROOT="$RUNNER_TEMP/goldinput-input/zip"
+              if ! find "$INPUT_ROOT" -type f \
+                \( -name 'eboot.bin' -o -iname '*.prx' -o -iname '*.sprx' -o -iname '*.elf' \) \
+                ! -path '*/analysis/elf/*' \
+                ! -path '*/analysis/input/*' \
+                ! -path '*/analysis/converted/*' \
+                ! -path '*/analysis/ghidra_input/*' \
+                ! -path '*/analysis/decompiled/*' -print -quit | grep -q .; then
+                while IFS= read -r -d '' nested; do
+                  dest="${nested%.zip}.unpacked"
+                  mkdir -p "$dest"
+                  unzip -oq "$nested" -d "$dest"
+                done < <(find "$INPUT_ROOT" -type f -name '*.zip' -print0)
+              fi
               ;;
             *)
-              echo "Formato não suportado."
-              exit 1
+              mkdir -p "$RUNNER_TEMP/goldinput-input/single"
+              cp "$SOURCE_PATH" "$RUNNER_TEMP/goldinput-input/single/$(basename "$SOURCE_PATH")"
+              INPUT_ROOT="$RUNNER_TEMP/goldinput-input/single"
               ;;
           esac
 
-          APP_FILE="$(find "$STAGE" -type f -name 'goldinput_loader.prx' -print -quit || true)"
+          mkdir -p analysis/input analysis/converted analysis/ghidra_input analysis/metadata analysis/strings analysis/logs
+          mapfile -d '' FILES < <(
+            find "$INPUT_ROOT" -type f \
+              \( -name 'eboot.bin' -o -iname '*.prx' -o -iname '*.sprx' -o -iname '*.elf' \) \
+              ! -path '*/analysis/elf/*' \
+              ! -path '*/analysis/input/*' \
+              ! -path '*/analysis/converted/*' \
+              ! -path '*/analysis/ghidra_input/*' \
+              ! -path '*/analysis/decompiled/*' \
+              -print0 | sort -z
+          )
 
-          if [[ -z "$APP_FILE" ]]; then
-            echo "goldinput_loader.prx não encontrado."
-            find "$STAGE" -maxdepth 5 -type f | head -200
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "Nenhum eboot.bin, PRX, SPRX ou ELF foi encontrado na entrada."
+            find "$INPUT_ROOT" -maxdepth 5 -type f | head -200
             exit 1
           fi
 
-          APP_DIR="$(dirname "$APP_FILE")"
-          cp -a "$APP_DIR/." analysis/extracted/
+          for f in "${FILES[@]}"; do
+            rel="${f#"$INPUT_ROOT"/}"
+            safe="$(printf '%s' "$rel" | sed 's#[/ ]#__#g' | tr -cd 'A-Za-z0-9._-')"
+            cp "$f" "analysis/input/$safe"
+          done
 
-          find analysis/extracted -type f -printf '%P\n' | sort > analysis/file-list.txt
+          find analysis/input -type f -print | sort > analysis/metadata/input-files.txt
+          echo "Arquivos preparados: ${#FILES[@]}"
 
-      - name: Converter SELF/PRX em ELF e gerar análise estática
+      - name: Criar conversor SELF para ELF com validação de segmentos
+        shell: bash
+        run: |
+          mkdir -p scripts
+          cat > scripts/self2elf.py <<'PY'
+          #!/usr/bin/env python3
+          import struct
+          import sys
+          import zlib
+          from pathlib import Path
+
+          SELF_MAGIC = b"\x4f\x15\x3d\x1d"
+          ELF_MAGIC = b"\x7fELF"
+          SELF_HEADER_SIZE = 0x20
+          SELF_SEGMENT = struct.Struct("<QQQQ")
+          ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
+          ELF_PHDR = struct.Struct("<IIQQQQQQ")
+          PT_SCE_VERSION = 0x6FFFFF01
+          SEG_ENCRYPTED = 0x2
+          SEG_COMPRESSED = 0x8
+          SEG_BLOCKED = 0x800
+
+          def convert(data: bytes) -> tuple[bytes, list, set]:
+              if data[:4] == ELF_MAGIC:
+                  return data, [], set()
+              if data[:4] != SELF_MAGIC:
+                  raise ValueError("arquivo não é SELF nem ELF")
+              if len(data) < SELF_HEADER_SIZE:
+                  raise ValueError("SELF truncado")
+
+              seg_count = struct.unpack_from("<H", data, 0x18)[0]
+              table_end = SELF_HEADER_SIZE + seg_count * SELF_SEGMENT.size
+              if seg_count == 0 or table_end + ELF_HEADER.size > len(data):
+                  raise ValueError("tabela SELF inválida")
+
+              segments = [SELF_SEGMENT.unpack_from(data, SELF_HEADER_SIZE + i * SELF_SEGMENT.size)
+                          for i in range(seg_count)]
+              elf_at = table_end
+              ehdr = list(ELF_HEADER.unpack_from(data, elf_at))
+              if ehdr[0][:4] != ELF_MAGIC:
+                  raise ValueError("cabeçalho ELF embutido não encontrado")
+
+              e_phoff, e_phentsize, e_phnum = ehdr[5], ehdr[9], ehdr[10]
+              if e_phentsize != ELF_PHDR.size or e_phnum == 0 or e_phnum > 256:
+                  raise ValueError(f"tabela de program headers inválida: entsize={e_phentsize}, count={e_phnum}")
+              ph_end = e_phoff + e_phnum * e_phentsize
+              if elf_at + ph_end > len(data):
+                  raise ValueError("program headers ultrapassam o SELF")
+
+              phdrs = [ELF_PHDR.unpack_from(data, elf_at + e_phoff + i * e_phentsize)
+                       for i in range(e_phnum)]
+              out_end = max([ph_end] + [p[2] + p[5] for p in phdrs])
+              out = bytearray(out_end)
+
+              ehdr[6] = 0
+              ehdr[11] = 0
+              ehdr[12] = 0
+              ehdr[13] = 0
+              ELF_HEADER.pack_into(out, 0, *ehdr)
+              for i, ph in enumerate(phdrs):
+                  ELF_PHDR.pack_into(out, e_phoff + i * e_phentsize, *ph)
+
+              filled = set()
+              for flags, file_offset, file_size, mem_size in segments:
+                  if not (flags & SEG_BLOCKED):
+                      continue
+                  ph_id = (flags >> 20) & 0xFFF
+                  if ph_id >= len(phdrs):
+                      raise ValueError(f"SELF aponta para program header inexistente: {ph_id}")
+                  if flags & SEG_ENCRYPTED:
+                      raise ValueError(f"segmento {ph_id} criptografado; conversão recusada")
+                  if file_offset + file_size > len(data):
+                      raise ValueError(f"segmento {ph_id} ultrapassa o tamanho do SELF")
+
+                  blob = data[file_offset:file_offset + file_size]
+                  if flags & SEG_COMPRESSED:
+                      try:
+                          blob = zlib.decompress(blob)
+                      except zlib.error as exc:
+                          raise ValueError(f"falha ao descompactar segmento {ph_id}: {exc}") from exc
+
+                  p_offset, p_filesz = phdrs[ph_id][2], phdrs[ph_id][5]
+                  if len(blob) < p_filesz:
+                      raise ValueError(f"segmento {ph_id} incompleto: {len(blob)} bytes; esperado {p_filesz}")
+                  if p_offset + p_filesz > len(out):
+                      raise ValueError(f"destino do segmento {ph_id} fora do ELF")
+                  out[p_offset:p_offset + p_filesz] = blob[:p_filesz]
+                  filled.add(ph_id)
+
+              for i, ph in enumerate(phdrs):
+                  if ph[0] == PT_SCE_VERSION and ph[5] and i not in filled:
+                      size = ph[5]
+                      if size > len(data):
+                          raise ValueError("PT_SCE_VERSION inválido")
+                      out[ph[2]:ph[2] + size] = data[-size:]
+                      filled.add(i)
+
+              if not filled:
+                  raise ValueError("nenhum segmento ELF foi reconstruído")
+
+              for i, ph in enumerate(phdrs):
+                  if ph[0] in (1, 0x61000010) and ph[5] > 0 and i not in filled:
+                      raise ValueError(f"segmento carregável {i} não foi reconstruído")
+              return bytes(out), phdrs, filled
+
+          def main() -> int:
+              if len(sys.argv) != 3:
+                  print("uso: self2elf.py entrada.self saida.elf", file=sys.stderr)
+                  return 2
+              src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+              try:
+                  elf, phdrs, filled = convert(src.read_bytes())
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  dst.write_bytes(elf)
+                  print(f"{src} -> {dst} ({len(elf)} bytes)")
+                  for i, ph in enumerate(phdrs):
+                      print(f"PH {i:02d} type=0x{ph[0]:08x} off=0x{ph[2]:x} vaddr=0x{ph[3]:x} filesz=0x{ph[5]:x} {'DATA' if i in filled else 'sem bloco próprio'}")
+                  return 0
+              except Exception as exc:
+                  print(f"ERRO: {exc}", file=sys.stderr)
+                  return 1
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+
+      - name: Reconstruir os ELF e validar o conteúdo do mouse
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p analysis/elf analysis/static analysis/logs analysis/metadata
+          while IFS= read -r input; do
+            safe="$(basename "$input")"
+            output="analysis/converted/${safe}.elf"
+            log="analysis/logs/${safe}.self2elf.log"
 
-          git clone --depth 1 https://github.com/SocraticBliss/ps4_unfself.git "$RUNNER_TEMP/ps4_unfself"
-          UNFSELF="$RUNNER_TEMP/ps4_unfself/ps4_unfself.py"
+            python3 scripts/self2elf.py "$input" "$output" > "$log" 2>&1 || {
+              cat "$log"
+              echo "Falha ao converter $safe"
+              exit 1
+            }
 
-          printf 'Arquivo\tFormato\tResultado\n' > analysis/metadata/conversion.tsv
+            strings -a -t x -n 4 "$output" > "analysis/strings/${safe}.strings.txt" || true
+            file "$output" >> analysis/metadata/file-types.txt
+            sha256sum "$input" "$output" >> analysis/metadata/sha256.txt
+            readelf -W -h -l "$output" > "analysis/metadata/${safe}.headers.txt" 2>&1 || true
 
-          while IFS= read -r -d '' original; do
-            magic="$(od -An -N4 -tx1 "$original" | tr -d ' \n')"
-            relative="${original#analysis/extracted/}"
-            safe_name="$(printf '%s' "$relative" | sed 's#[/ ]#__#g' | tr -cd 'A-Za-z0-9._-')"
-            output="analysis/elf/${safe_name}.elf"
-            log="analysis/logs/${safe_name}.unfself.log"
+            python3 - "$output" "analysis/ghidra_input/${safe}.elf" <<'PY'
+          import struct, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          data = bytearray(src.read_bytes())
+          if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+              raise SystemExit(f"ELF64 little-endian inválido: {src}")
+          etype = struct.unpack_from("<H", data, 16)[0]
+          if etype in (0xFE00, 0xFE10, 0xFE18):
+              struct.pack_into("<H", data, 16, 3)
 
-            case "$magic" in
-              7f454c46)
-                cp "$original" "$output"
-                printf '%s\tELF\tCopiado sem conversão\n' "$relative" >> analysis/metadata/conversion.tsv
-                ;;
-              4f153d1d)
-                temp_dir="$(mktemp -d)"
-                cp "$original" "$temp_dir/input.self"
+          phoff = struct.unpack_from("<Q", data, 0x20)[0]
+          phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+          if phentsize != 56 or phnum == 0 or phoff + phentsize * phnum > len(data):
+              raise SystemExit(f"Tabela de program headers inválida: {src}")
+          relro_mapped = 0
+          for index in range(phnum):
+              entry = phoff + index * phentsize
+              p_type = struct.unpack_from("<I", data, entry)[0]
+              if p_type == 0x61000010:
+                  struct.pack_into("<I", data, entry, 1)
+                  relro_mapped += 1
 
-                if (cd "$temp_dir" && python3 "$UNFSELF" input.self) > "$GITHUB_WORKSPACE/$log" 2>&1; then
-                  if [[ -s "$temp_dir/input.elf" ]] && [[ "$(od -An -N4 -tx1 "$temp_dir/input.elf" | tr -d ' \n')" == "7f454c46" ]]; then
-                    cp "$temp_dir/input.elf" "$output"
-                    printf '%s\tPS4 SELF\tConvertido para ELF\n' "$relative" >> analysis/metadata/conversion.tsv
-                  else
-                    printf '%s\tPS4 SELF\tConversão não gerou ELF válido\n' "$relative" >> analysis/metadata/conversion.tsv
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          dst.write_bytes(data)
+          print(f"{src}: e_type original=0x{etype:04x}; PT_SCE_RELRO mapeados={relro_mapped}; cópia pronta")
+          PY
+          done < <(find analysis/input -type f -print | sort)
+
+          MOUSE_MODULE="$(find analysis/converted -type f -name '*goldinput_loader.prx.elf' -print -quit || true)"
+          if [[ -n "$MOUSE_MODULE" ]]; then
+            MOUSE_STRINGS="$(find analysis/strings -type f -name '*goldinput_loader.prx.strings.txt' -print -quit || true)"
+            if [[ -z "$MOUSE_STRINGS" ]]; then
+              echo "Relatório de strings não encontrado."
+              exit 1
+            fi
+            for marker in "USB mouse (boot)" "procon-mouse" "procon-mouse-tick" "sceUsbdInterruptTransfer"; do
+              grep -Fq "$marker" "$MOUSE_STRINGS" || {
+                echo "Validação falhou: '$marker' não apareceu no ELF reconstruído."
+                exit 1
+              }
+            done
+            echo "Validação: strings de mouse preservadas." | tee analysis/metadata/mouse-validation.txt
+          else
+            echo "Aviso: goldinput_loader.prx não encontrado pelo nome esperado." | tee analysis/metadata/mouse-validation.txt
+          fi
+
+      - name: Criar parser das tabelas dinâmicas SCE
+        shell: bash
+        run: |
+          cat > scripts/ps4dyn.py <<'PY'
+          #!/usr/bin/env python3
+          import json, struct, sys
+          from pathlib import Path
+
+          PT_DYNAMIC = 2
+          PT_SCE_DYNLIBDATA = 0x61000000
+          PT_SCE_VERSION = 0x6FFFFF01
+          DT_NEEDED = 1
+          DT_SCE_MODULE_INFO = 0x6100000D
+          DT_SCE_NEEDED_MODULE = 0x6100000F
+          DT_SCE_EXPORT_LIB = 0x61000013
+          DT_SCE_IMPORT_LIB = 0x61000015
+          DT_SCE_JMPREL = 0x61000029
+          DT_SCE_PLTRELSZ = 0x6100002D
+          DT_SCE_RELA = 0x6100002F
+          DT_SCE_RELASZ = 0x61000031
+          DT_SCE_STRTAB = 0x61000035
+          DT_SCE_STRSZ = 0x61000037
+          DT_SCE_SYMTAB = 0x61000039
+          DT_SCE_SYMTABSZ = 0x6100003F
+          STT = {0: "notype", 1: "object", 2: "func", 3: "section", 4: "file", 6: "tls"}
+          STB = {0: "local", 1: "global", 2: "weak"}
+          B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+
+          def cstr(buf, off):
+              if off < 0 or off >= len(buf):
+                  return ""
+              end = buf.find(b"\0", off)
+              if end < 0:
+                  end = len(buf)
+              return buf[off:end].decode("ascii", "replace")
+
+          def decode_index(s):
+              value = 0
+              for ch in s:
+                  value = value * 64 + B64.index(ch)
+              return value
+
+          def load_nid_names(path):
+              names = {}
+              if not path or not Path(path).is_file():
+                  return names
+              for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2 and len(parts[0]) >= 8:
+                      names[parts[0]] = parts[1].strip()
+              return names
+
+          def parse(path, nid_names):
+              elf = Path(path).read_bytes()
+              if elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
+                  raise ValueError("não é ELF64 little-endian")
+              phoff = struct.unpack_from("<Q", elf, 0x20)[0]
+              phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+              phdrs = [struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize) for i in range(phnum)]
+              dyn = next((p for p in phdrs if p[0] == PT_DYNAMIC), None)
+              dlib = next((p for p in phdrs if p[0] == PT_SCE_DYNLIBDATA), None)
+              if dyn is None or dlib is None:
+                  raise ValueError("PT_DYNAMIC ou PT_SCE_DYNLIBDATA ausente")
+              dyn_data = elf[dyn[2]:dyn[2] + dyn[5]]
+              dlib_data = elf[dlib[2]:dlib[2] + dlib[5]]
+              tags = []
+              for off in range(0, len(dyn_data) - 15, 16):
+                  tag, val = struct.unpack_from("<qQ", dyn_data, off)
+                  if tag == 0:
+                      break
+                  tags.append((tag, val))
+              single = {tag: val for tag, val in tags}
+              for required in (DT_SCE_STRTAB, DT_SCE_STRSZ, DT_SCE_SYMTAB, DT_SCE_SYMTABSZ):
+                  if required not in single:
+                      raise ValueError(f"dynamic tag obrigatório ausente: 0x{required:x}")
+              str_off, str_size = single[DT_SCE_STRTAB], single[DT_SCE_STRSZ]
+              strtab = dlib_data[str_off:str_off + str_size]
+
+              def lib_entry(val):
+                  return {"name": cstr(strtab, val & 0xffffffff),
+                          "version": (val >> 32) & 0xffff,
+                          "id": (val >> 48) & 0xffff}
+
+              result = {"needed": [], "modules": [], "import_libs": [], "export_libs": [], "module_info": None}
+              for tag, val in tags:
+                  if tag == DT_NEEDED:
+                      result["needed"].append(cstr(strtab, val))
+                  elif tag == DT_SCE_NEEDED_MODULE:
+                      result["modules"].append(lib_entry(val))
+                  elif tag == DT_SCE_IMPORT_LIB:
+                      result["import_libs"].append(lib_entry(val))
+                  elif tag == DT_SCE_EXPORT_LIB:
+                      result["export_libs"].append(lib_entry(val))
+                  elif tag == DT_SCE_MODULE_INFO:
+                      result["module_info"] = lib_entry(val)
+
+              modules = {m["id"]: m["name"] for m in result["modules"]}
+              libraries = {x["id"]: x["name"] for x in result["import_libs"] + result["export_libs"]}
+              if result["module_info"]:
+                  modules.setdefault(result["module_info"]["id"], result["module_info"]["name"])
+
+              sym_off, sym_size = single[DT_SCE_SYMTAB], single[DT_SCE_SYMTABSZ]
+              if sym_off + sym_size > len(dlib_data) or sym_size % 24:
+                  raise ValueError("tabela de símbolos fora dos limites")
+              symbols = []
+              for off in range(sym_off, sym_off + sym_size, 24):
+                  st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", dlib_data, off)
+                  raw = cstr(strtab, st_name)
+                  symbol = {"raw": raw, "type": STT.get(st_info & 0xf, str(st_info & 0xf)),
+                            "bind": STB.get(st_info >> 4, str(st_info >> 4)),
+                            "value": st_value, "size": st_size, "defined": st_shndx != 0}
+                  parts = raw.split("#")
+                  if len(parts) == 3:
+                      nid, lib64, mod64 = parts
+                      try:
+                          lib_name = libraries.get(decode_index(lib64), lib64)
+                          mod_name = modules.get(decode_index(mod64), mod64)
+                      except ValueError:
+                          lib_name, mod_name = lib64, mod64
+                      symbol.update({"nid": nid, "library": lib_name, "module": mod_name,
+                                     "name": nid_names.get(nid)})
+                  else:
+                      symbol.update({"nid": None, "library": None, "module": None, "name": raw or None})
+                  symbols.append(symbol)
+
+              def relocations(tag_off, tag_size):
+                  if tag_off not in single or tag_size not in single:
+                      return []
+                  off, size = single[tag_off], single[tag_size]
+                  if off + size > len(dlib_data) or size % 24:
+                      raise ValueError("tabela de relocations fora dos limites")
+                  found = []
+                  for pos in range(off, off + size, 24):
+                      r_off, r_info, r_add = struct.unpack_from("<QQq", dlib_data, pos)
+                      found.append((r_off, r_info & 0xffffffff, r_info >> 32, r_add))
+                  return found
+
+              imports = []
+              for r_off, r_type, r_sym, r_add in relocations(DT_SCE_JMPREL, DT_SCE_PLTRELSZ):
+                  sym = symbols[r_sym] if r_sym < len(symbols) else {}
+                  imports.append({"got": r_off, "kind": "plt", "nid": sym.get("nid"),
+                                  "raw": sym.get("raw"), "library": sym.get("library"),
+                                  "module": sym.get("module"), "name": sym.get("name")})
+
+              data_imports, rela_counts = [], {}
+              for r_off, r_type, r_sym, r_add in relocations(DT_SCE_RELA, DT_SCE_RELASZ):
+                  rela_counts[r_type] = rela_counts.get(r_type, 0) + 1
+                  if r_type in (1, 6) and r_sym and r_sym < len(symbols):
+                      sym = symbols[r_sym]
+                      if not sym["defined"]:
+                          data_imports.append({"addr": r_off, "addend": r_add, "nid": sym.get("nid"),
+                                               "name": sym.get("name"), "library": sym.get("library"),
+                                               "module": sym.get("module")})
+
+              exports = [s for s in symbols if s["defined"] and s["bind"] != "local"]
+              result.update({"imports": imports, "data_imports": data_imports, "exports": exports,
+                             "symbols": symbols, "rela_type_counts": rela_counts})
+              return result
+
+          def main():
+              if len(sys.argv) not in (4, 5):
+                  raise SystemExit("uso: ps4dyn.py arquivo.elf saida.json saida.tsv [aerolib.csv]")
+              nid_names = load_nid_names(sys.argv[4]) if len(sys.argv) == 5 else {}
+              result = parse(sys.argv[1], nid_names)
+              Path(sys.argv[2]).write_text(json.dumps(result, indent=2), encoding="utf-8")
+              rows = []
+              for sym in result["exports"]:
+                  if sym["type"] == "func" and sym["value"]:
+                      name = sym.get("name") or ("export_" + (sym.get("nid") or sym.get("raw", "unknown")).replace("#", "_"))
+                      rows.append(("EXPORT_FUNC", sym["value"], name))
+                  elif sym["value"]:
+                      name = sym.get("name") or ("export_" + (sym.get("nid") or sym.get("raw", "unknown")).replace("#", "_"))
+                      rows.append(("EXPORT_DATA", sym["value"], name))
+              for imp in result["imports"]:
+                  resolved = imp.get("name")
+                  raw_id = imp.get("nid") or "unknown"
+                  label = "import_{}_{}".format(imp.get("library") or "lib", resolved or raw_id).replace("#", "_")
+                  rows.append(("IMPORT_GOT", imp["got"], label))
+              for imp in result["data_imports"]:
+                  resolved = imp.get("name")
+                  raw_id = imp.get("nid") or "unknown"
+                  label = "import_data_{}_{}".format(imp.get("library") or "lib", resolved or raw_id).replace("#", "_")
+                  rows.append(("IMPORT_DATA", imp["addr"], label))
+              Path(sys.argv[3]).write_text("".join(f"{kind}\t{addr:x}\t{name}\n" for kind, addr, name in rows), encoding="utf-8")
+              resolved = sum(1 for item in result["imports"] if item.get("name"))
+              print("needed={} modules={} import_libs={} imports={} ({} resolvidos) exports={}".format(
+                  len(result["needed"]), len(result["modules"]), len(result["import_libs"]),
+                  len(result["imports"]), resolved, len(result["exports"])))
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Extrair imports, exports, NIDs e referências de mouse
+        shell: bash
+        run: |
+          set -euo pipefail
+          NID_DB="analysis/metadata/aerolib.csv"
+          if curl -fsSL --retry 3 --retry-delay 2 \
+            https://raw.githubusercontent.com/SocraticBliss/ps4_module_loader/master/aerolib.csv \
+            -o "$NID_DB"; then
+            echo "Banco comunitário de NIDs baixado: $(wc -l < "$NID_DB") linhas"
+            curl -fsSL --retry 2 \
+              https://raw.githubusercontent.com/SocraticBliss/ps4_module_loader/master/LICENSE \
+              -o analysis/metadata/aerolib-LICENSE.txt || true
+          else
+            echo "Banco de NIDs indisponível; NIDs sem nome resolvido."
+            : > "$NID_DB"
+          fi
+
+          for elf in analysis/converted/*.elf; do
+            [[ -f "$elf" ]] || continue
+            base="$(basename "$elf")"
+            stem="${base%.elf}"
+            json_out="analysis/metadata/${stem}.dynamic.json"
+            tsv_out="analysis/metadata/${stem}.symbols.tsv"
+            if python3 scripts/ps4dyn.py "$elf" "$json_out" "$tsv_out" "$NID_DB" > "analysis/logs/${base}.ps4dyn.log" 2>&1; then
+              cat "analysis/logs/${base}.ps4dyn.log"
+            else
+              echo "Sem tabela dinâmica SCE utilizável em $base" | tee "analysis/logs/${base}.ps4dyn.log"
+            fi
+
+            grep -Ein -C 2 'mouse|procon|usb|hid|pointer|deadzone|sensitiv|stick|interrupttransfer|controltransfer' \
+              "analysis/strings/${base%.elf}.strings.txt" > "analysis/metadata/${base}.mouse-strings.txt" || true
+          done
+
+      - name: Preparar ELF PS4 para Ghidra com imports e EH_FRAME
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOL_REPO="$RUNNER_TEMP/ctr-ps4-re-tools"
+          git clone --depth 1 https://github.com/FrankHUN88453/CTR-NitroFueled-PC.git "$TOOL_REPO"
+          git -C "$TOOL_REPO" rev-parse HEAD | tee analysis/metadata/ctr-ps4-re-tools-commit.txt
+          cp "$TOOL_REPO/LICENSE" analysis/metadata/CTR-NitroFueled-PC-LICENSE.txt
+          cp "$TOOL_REPO/tools/prep_ghidra.py" scripts/prep_ghidra.py
+          cp "$TOOL_REPO/ghidra_scripts/ApplyPs4Symbols.java" scripts/ApplyPs4Symbols.java
+          python3 -m py_compile scripts/prep_ghidra.py
+
+          for elf in analysis/converted/*.elf; do
+            [[ -f "$elf" ]] || continue
+            base="$(basename "$elf")"
+            stem="${base%.elf}"
+            dyn="analysis/metadata/${stem}.dynamic.json"
+            out="analysis/ghidra_input/${base}"
+            fallback="${out}.fallback"
+            symbols="analysis/metadata/${stem}.ghidra.symbols.tsv"
+            log="analysis/logs/${base}.prep-ghidra.log"
+
+            [[ -s "$out" ]] && cp "$out" "$fallback"
+            if [[ ! -s "$dyn" ]]; then
+              echo "Sem JSON dinâmico SCE; mantendo ELF genérico de fallback." | tee "$log"
+              rm -f "$fallback"
+              continue
+            fi
+
+            if python3 scripts/prep_ghidra.py "$elf" "$dyn" "$out" "$symbols" > "$log" 2>&1; then
+              readelf -W -h -l "$out" > "analysis/metadata/${stem}.ghidra.headers.txt"
+              fcount="$(awk '$1 == "F" {n++} END {print n+0}' "$symbols")"
+              icount="$(awk '$1 == "I" {n++} END {print n+0}' "$symbols")"
+              validation_failed=0
+              if [[ "$stem" == *goldinput_loader.prx* ]]; then
+                for marker in "USB mouse (boot)" "procon-mouse" "procon-mouse-tick" "sceUsbdInterruptTransfer"; do
+                  if ! strings -a "$out" | grep -Fq "$marker"; then
+                    echo "String ausente: $marker; restaurando fallback." >> "$log"
+                    cp "$fallback" "$out"
+                    rm -f "$symbols"
+                    validation_failed=1
+                    break
                   fi
-                else
-                  printf '%s\tPS4 SELF\tFalha na conversão; ver log\n' "$relative" >> analysis/metadata/conversion.tsv
-                fi
+                done
+              fi
+              if [[ "$validation_failed" -eq 0 ]]; then
+                printf 'Preparação PS4 para Ghidra: OK\nFunções EH_FRAME: %s\nStubs de importação: %s\n' \
+                  "$fcount" "$icount" > "analysis/metadata/${stem}.prep-status.txt"
+              else
+                printf 'Preparação PS4 para Ghidra: fallback genérico restaurado\n' \
+                  > "analysis/metadata/${stem}.prep-status.txt"
+              fi
+              rm -f "$fallback"
+            else
+              echo "prep_ghidra.py falhou; restaurando ELF genérico." >> "$log"
+              [[ -s "$fallback" ]] && cp "$fallback" "$out"
+              rm -f "$symbols" "$fallback"
+            fi
+            cat "$log"
+          done
 
-                rm -rf "$temp_dir"
-                ;;
-            esac
-          done < <(find analysis/extracted -type f -print0)
-
-          if ! find analysis/elf -type f -name '*.elf' -print -quit | grep -q .; then
-            echo "Nenhum ELF foi produzido."
-          fi
-
-          while IFS= read -r -d '' elf; do
-            name="$(basename "$elf")"
-
-            strings -a -n 4 "$elf" > "analysis/static/${name}.strings.txt" || true
-
-            grep -Ein -C 3 'mouse|procon|usb|hid|input|pointer|deadzone|sensitiv|stick|sceUsbd|interrupttransfer|controltransfer' \
-              "analysis/static/${name}.strings.txt" > "analysis/static/${name}.mouse-usb-hits.txt" || true
-
-            readelf -W -a "$elf" > "analysis/static/${name}.readelf.txt" 2>&1 || true
-
-            objdump -d -Mintel "$elf" > "analysis/static/${name}.disassembly.txt" 2>&1 || true
-
-            file "$elf" >> analysis/metadata/file-types.txt
-
-          done < <(find analysis/elf -type f -name '*.elf' -print0)
-
-      - name: Baixar Ghidra oficial
-        if: inputs.run_ghidra
+      - name: Criar script Ghidra para exportar pseudocódigo, funções e xrefs
         shell: bash
         run: |
-          set -euo pipefail
-
-          RELEASE_JSON="$RUNNER_TEMP/ghidra-release.json"
-
-          curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest -o "$RELEASE_JSON"
-
-          GHIDRA_URL="$(jq -r '.assets[] | select((.name | startswith("ghidra_")) and (.name | endswith(".zip"))) | .browser_download_url' "$RELEASE_JSON" | head -n 1)"
-
-          if [[ -z "$GHIDRA_URL" || "$GHIDRA_URL" == "null" ]]; then
-            echo "Não encontrei o ZIP oficial do Ghidra."
-            exit 1
-          fi
-
-          curl -fL --retry 3 "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
-
-          mkdir -p "$RUNNER_TEMP/ghidra"
-          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP/ghidra"
-
-          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra" -mindepth 1 -maxdepth 1 -type d -name 'ghidra_*' -print -quit)"
-
-          if [[ -z "$GHIDRA_HOME" ]]; then
-            echo "Pasta do Ghidra não encontrada."
-            exit 1
-          fi
-
-          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
-
-          mkdir -p analysis/scripts analysis/decompiled analysis/ghidra-logs
-
-      - name: Criar script de exportação do pseudocódigo
-        if: inputs.run_ghidra
-        shell: bash
-        run: |
-          cat > analysis/scripts/ExportDecompiler.java <<'JAVA'
+          cat > scripts/ExportDecompiler.java <<'JAVA'
           import ghidra.app.decompiler.DecompInterface;
           import ghidra.app.decompiler.DecompileResults;
           import ghidra.app.script.GhidraScript;
@@ -198,6 +596,10 @@ jobs:
           import ghidra.program.model.listing.FunctionIterator;
           import ghidra.program.model.listing.Instruction;
           import ghidra.program.model.listing.InstructionIterator;
+          import ghidra.program.model.listing.Data;
+          import ghidra.program.model.listing.DataIterator;
+          import ghidra.program.model.symbol.Reference;
+          import ghidra.program.model.symbol.ReferenceIterator;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStreamWriter;
@@ -205,155 +607,179 @@ jobs:
           import java.nio.charset.StandardCharsets;
 
           public class ExportDecompiler extends GhidraScript {
-
-              private PrintWriter writer(File file) throws Exception {
-                  return new PrintWriter(new OutputStreamWriter(
-                      new FileOutputStream(file), StandardCharsets.UTF_8));
+              private PrintWriter open(File file) throws Exception {
+                  return new PrintWriter(new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8));
               }
 
               @Override
               public void run() throws Exception {
                   String[] args = getScriptArgs();
-
-                  if (args.length < 1) {
-                      printerr("Informe a pasta de saída.");
-                      return;
-                  }
-
-                  String programName = currentProgram.getName().replaceAll("[^A-Za-z0-9._-]", "_");
-
-                  File outDir = new File(args[0], programName);
-
-                  if (!outDir.exists() && !outDir.mkdirs()) {
-                      throw new Exception("Não foi possível criar a pasta.");
-                  }
+                  if (args.length == 0) throw new Exception("Informe a pasta de saída.");
+                  String safeName = currentProgram.getName().replaceAll("[^A-Za-z0-9._-]", "_");
+                  File dir = new File(args[0], safeName);
+                  if (!dir.exists() && !dir.mkdirs()) throw new Exception("Não foi possível criar " + dir);
 
                   DecompInterface decompiler = new DecompInterface();
-
                   decompiler.toggleCCode(true);
                   decompiler.toggleSyntaxTree(false);
                   decompiler.setSimplificationStyle("decompile");
-
-                  if (!decompiler.openProgram(currentProgram)) {
-                      throw new Exception("Ghidra não conseguiu abrir o programa.");
-                  }
+                  if (!decompiler.openProgram(currentProgram)) throw new Exception("Falha ao abrir programa no decompilador.");
 
                   int total = 0;
-                  int ok = 0;
+                  int success = 0;
+                  try (PrintWriter c = open(new File(dir, "pseudocode.c"));
+                       PrintWriter funcs = open(new File(dir, "functions.tsv"));
+                       PrintWriter asm = open(new File(dir, "disassembly.asm"));
+                       PrintWriter xrefs = open(new File(dir, "mouse-usb-xrefs.txt"))) {
 
-                  try (PrintWriter c = writer(new File(outDir, "pseudocode.c"));
-                       PrintWriter functions = writer(new File(outDir, "functions.txt"))) {
-
-                      FunctionIterator iterator =
-                          currentProgram.getFunctionManager().getFunctions(true);
-
+                      FunctionIterator iterator = currentProgram.getFunctionManager().getFunctions(true);
                       while (iterator.hasNext() && !monitor.isCancelled()) {
-
                           Function function = iterator.next();
                           total++;
-
-                          functions.println(
-                              function.getEntryPoint() + "\t" + function.getName());
-
-                          c.println("\n/* ------------------------------------------------------------ */");
+                          funcs.println(function.getEntryPoint() + "\t" + function.getName() + "\t" + function.getBody().getNumAddresses());
+                          c.println("\n/* ============================================================ */");
                           c.println("/* " + function.getName() + " @ " + function.getEntryPoint() + " */");
-                          c.println("/* ------------------------------------------------------------ */");
-
-                          DecompileResults result =
-                              decompiler.decompileFunction(function, 120, monitor);
-
-                          if (result != null &&
-                              result.decompileCompleted() &&
-                              result.getDecompiledFunction() != null) {
-
+                          c.println("/* ============================================================ */");
+                          DecompileResults result = decompiler.decompileFunction(function, 180, monitor);
+                          if (result != null && result.decompileCompleted() && result.getDecompiledFunction() != null) {
                               c.println(result.getDecompiledFunction().getC());
-                              ok++;
-
+                              success++;
                           } else {
-
-                              c.println("/* Falha ao decompilar: " +
-                                  (result == null ? "sem resultado" :
-                                  result.getErrorMessage()) + " */");
+                              c.println("/* Não decompilada: " + (result == null ? "sem resultado" : result.getErrorMessage()) + " */");
                           }
                       }
-                  }
 
-                  try (PrintWriter asm = writer(new File(outDir, "disassembly.asm"))) {
-
-                      InstructionIterator instructions =
-                          currentProgram.getListing().getInstructions(true);
-
+                      InstructionIterator instructions = currentProgram.getListing().getInstructions(true);
                       while (instructions.hasNext() && !monitor.isCancelled()) {
                           Instruction instruction = instructions.next();
                           asm.println(instruction.getAddress() + ":\t" + instruction.toString());
                       }
+
+                      DataIterator dataIterator = currentProgram.getListing().getDefinedData(true);
+                      while (dataIterator.hasNext() && !monitor.isCancelled()) {
+                          Data data = dataIterator.next();
+                          String value = data.getDefaultValueRepresentation();
+                          if (value == null) continue;
+                          String lower = value.toLowerCase();
+                          if (!(lower.contains("mouse") || lower.contains("procon") || lower.contains("usb") || lower.contains("hid"))) continue;
+                          var refs = currentProgram.getReferenceManager().getReferencesTo(data.getAddress());
+                          while (refs.hasNext()) {
+                              var ref = refs.next();
+                              Function caller = currentProgram.getFunctionManager().getFunctionContaining(ref.getFromAddress());
+                              xrefs.println(data.getAddress() + "\t" + value + "\t" + ref.getFromAddress() + "\t" + (caller == null ? "sem função identificada" : caller.getName()));
+                          }
+                      }
                   }
 
-                  try (PrintWriter summary =
-                      writer(new File(outDir, "decompilation-summary.txt"))) {
-
+                  try (PrintWriter summary = open(new File(dir, "summary.txt"))) {
                       summary.println("Programa: " + currentProgram.getName());
-                      summary.println("Arquitetura: " + currentProgram.getLanguageID());
-                      summary.println("Funções encontradas: " + total);
-                      summary.println("Funções decompiladas: " + ok);
-                      summary.println("Saída: pseudocódigo reconstruído, não fonte original.");
+                      summary.println("Linguagem: " + currentProgram.getLanguageID());
+                      summary.println("Funções identificadas: " + total);
+                      summary.println("Funções com pseudocódigo: " + success);
+                      summary.println("Pseudocódigo reconstruído, não fonte original.");
                   }
-
                   decompiler.dispose();
-
-                  println("Exportadas " + ok + " de " + total + " funções.");
+                  println("Exportadas " + success + " de " + total + " funções.");
               }
           }
           JAVA
 
-      - name: Executar análise e decompilação no Ghidra
-        if: inputs.run_ghidra
+      - name: Baixar Ghidra 12.2 oficial e validar SHA-256
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
+          GHIDRA_FILE="ghidra_12.2_PUBLIC_20261016.zip"
+          GHIDRA_URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/${GHIDRA_FILE}"
+          GHIDRA_SHA256="2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
 
+          curl -fL --retry 3 --retry-delay 3 "$GHIDRA_URL" -o "$RUNNER_TEMP/$GHIDRA_FILE"
+          echo "$GHIDRA_SHA256  $RUNNER_TEMP/$GHIDRA_FILE" | sha256sum --check --status || {
+            echo "Falha na validação SHA-256 do Ghidra; download descartado."
+            exit 1
+          }
+
+          mkdir -p "$RUNNER_TEMP/ghidra"
+          unzip -q "$RUNNER_TEMP/$GHIDRA_FILE" -d "$RUNNER_TEMP/ghidra"
+          GHIDRA_HOME="$RUNNER_TEMP/ghidra/ghidra_12.2_PUBLIC"
+          test -x "$GHIDRA_HOME/support/analyzeHeadless" || { echo "analyzeHeadless não encontrado"; exit 1; }
+          java -version
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+
+      - name: Executar análise completa no Ghidra
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p analysis/decompiled analysis/ghidra-logs "$RUNNER_TEMP/ghidra-projects"
+          shopt -s nullglob
+          for elf in analysis/ghidra_input/*.elf; do
+            base="$(basename "$elf")"
+            stem="${base%.elf}"
+            project="GI_${stem//[^A-Za-z0-9_]/_}"
+            log="analysis/ghidra-logs/${base}.log"
+            symbols="analysis/metadata/${stem}.ghidra.symbols.tsv"
+            if [[ ! -s "$symbols" ]]; then
+              symbols="analysis/metadata/${stem}.symbols.tsv"
+            fi
+            args=("$GHIDRA_HOME/support/analyzeHeadless" "$RUNNER_TEMP/ghidra-projects" "$project" -import "$elf" -overwrite -scriptPath "$GITHUB_WORKSPACE/scripts" -analysisTimeoutPerFile 900 -max-cpu 2)
+            if [[ -s "$symbols" ]]; then
+              args+=( -preScript ApplyPs4Symbols.java "$GITHUB_WORKSPACE/$symbols" )
+            fi
+            args+=( -postScript ExportDecompiler.java "$GITHUB_WORKSPACE/analysis/decompiled" )
+            "${args[@]}" > "$log" 2>&1 || echo "Ghidra teve erro em $base; confira $log"
+            tail -n 20 "$log" || true
+          done
 
-          found=0
+      - name: Criar índice das partes relacionadas ao mouse
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p analysis/mouse-focus
+          : > analysis/mouse-focus/trechos-relevantes.txt
+          while IFS= read -r -d '' source; do
+            relative="${source#analysis/decompiled/}"
+            matches="analysis/mouse-focus/$(basename "${source%.c}").matches.txt"
+            if grep -Ein -C 8 'mouse|procon|usb|hid|pointer|deadzone|sensitiv|stick|interrupttransfer|controltransfer|report' "$source" > "$matches"; then
+              {
+                echo "===== $relative ====="
+                echo "Arquivo: $matches"
+                cat "$matches"
+                echo
+              } >> analysis/mouse-focus/trechos-relevantes.txt
+            fi
+          done < <(find analysis/decompiled -type f -name pseudocode.c -print0)
 
-          while IFS= read -r -d '' elf; do
-            found=1
-
-            filename="$(basename "$elf")"
-            project="GI_$(printf '%s' "$filename" | tr -cd 'A-Za-z0-9_')"
-            log="analysis/ghidra-logs/${filename}.log"
-
-            echo "Analisando $filename com Ghidra..."
-
-            "$GHIDRA_HOME/support/analyzeHeadless" \
-              "$RUNNER_TEMP/ghidra-projects" "$project" \
-              -import "$elf" -overwrite \
-              -scriptPath "$GITHUB_WORKSPACE/analysis/scripts" \
-              -postScript ExportDecompiler.java "$GITHUB_WORKSPACE/analysis/decompiled" \
-              -analysisTimeoutPerFile 600 -max-cpu 2 > "$log" 2>&1 || {
-                echo "Erro em $filename. Consulte $log."
-              }
-
-          done < <(find analysis/elf -type f -name '*.elf' -print0)
-
-          if [[ "$found" -eq 0 ]]; then
-            echo "Nenhum ELF disponível para o Ghidra."
-          fi
-
-      - name: Criar ZIP final
+      - name: Gerar relatório e compactar resultados
         if: always()
         run: |
-          if [[ -d analysis ]]; then
-            zip -qr GoldInput-v00.11-reverso.zip analysis
-          fi
+          mkdir -p analysis/report
+          {
+            echo "Gold Input v00.11 - relatório de engenharia reversa"
+            echo "Gerado em: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo
+            echo "Arquivos convertidos:"
+            find analysis/converted -maxdepth 1 -type f -printf '%f (%s bytes)\n' 2>/dev/null | sort || true
+            echo
+            echo "Validação de mouse:"
+            cat analysis/metadata/mouse-validation.txt 2>/dev/null || true
+            echo
+            echo "Preparação PS4 / EH_FRAME:"
+            for f in analysis/metadata/*.prep-status.txt; do [[ -f "$f" ]] && { echo "--- $f"; cat "$f"; }; done
+            cat analysis/metadata/ctr-ps4-re-tools-commit.txt 2>/dev/null || true
+            echo
+            echo "Resumo Ghidra:"
+            find analysis/decompiled -name summary.txt -type f -print -exec cat {} \; 2>/dev/null || true
+            echo
+            echo "Índice de trechos relacionados ao mouse: analysis/mouse-focus/trechos-relevantes.txt"
+          } > analysis/report/README.txt
+          zip -qr GoldInput-v00.11-deep-analysis.zip analysis || true
 
-      - name: Publicar os resultados
+      - name: Publicar todos os resultados
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GoldInput-v00.11-engenharia-reversa
+          name: GoldInput-v00.11-deep-analysis
           path: |
             analysis/
-            GoldInput-v00.11-reverso.zip
+            GoldInput-v00.11-deep-analysis.zip
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 30
