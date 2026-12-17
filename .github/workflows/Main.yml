@@ -1,0 +1,76 @@
+
+name: Extract Gold Input PKG
+
+on:
+  workflow_dispatch:
+    inputs:
+      pkg_path:
+        description: "Caminho do PKG dentro do repositório"
+        required: true
+        default: "GoldInput-v00.11.pkg"
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar extrator de PKG
+        run: cargo install --git https://github.com/paulomanrique/ps4-pkg-extractor.git
+
+      - name: Verificar PKG
+        shell: bash
+        run: |
+          test -f "${{ inputs.pkg_path }}" || {
+            echo "PKG não encontrado: ${{ inputs.pkg_path }}"
+            exit 1
+          }
+          ls -lh "${{ inputs.pkg_path }}"
+
+      - name: Extrair arquivos
+        shell: bash
+        run: |
+          mkdir -p output
+          pkgextract "${{ inputs.pkg_path }}" -o output/GoldInput-v00.11
+
+      - name: Analisar executáveis e gerar relatório
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y file binutils
+          mkdir -p output/relatorio
+          find output/GoldInput-v00.11 -type f -print | sort > output/relatorio/lista-arquivos.txt
+          find output/GoldInput-v00.11 -type f \( -name 'eboot.bin' -o -name '*.sprx' -o -name '*.elf' \) -print0 |
+          while IFS= read -r -d '' f; do
+            base=$(basename "$f")
+            {
+              echo "===== $f ====="
+              file "$f"
+              readelf -h "$f" 2>&1 || true
+              echo
+              echo "----- Strings relevantes (USB / mouse / input) -----"
+              strings -a "$f" | grep -iE 'mouse|usb|hid|input|pointer|deadzone|sensitivity|stick' | head -n 300 || true
+            } >> "output/relatorio/${base}.txt"
+          done
+
+      - name: Compactar resultado
+        run: |
+          cd output
+          zip -qr ../GoldInput-v00.11-extraido.zip .
+
+      - name: Publicar arquivos extraídos
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldInput-v00.11-analise
+          path: |
+            GoldInput-v00.11-extraido.zip
+            output/relatorio/
+          if-no-files-found: error
+          retention-days: 7
